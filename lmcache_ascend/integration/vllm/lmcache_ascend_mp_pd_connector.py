@@ -42,6 +42,15 @@ Step status:
   receiver's alloc-time dedup from the receive buffer to the decoder's
   L1 so a repeated prompt is not re-transmitted by the producer. Both
   features fail open to the pre-Step-6 behavior.
+
+BASELINE BRANCH (mp-pd-pd-apc-baseline): this branch pins the decoder
+to that pre-Step-6 behavior as a benchmark ablation. The decoder uses
+only APC and arrived PD chunks; the Step-6 decoder-L1 loop is
+structurally off -- no store-through (nothing ever populates the
+decoder's L1 pool) and no alloc-time L1 dedup (the producer ships its
+full paged-pool coverage on every request). The upstream L1 lookup is
+retained: it is the async-wait pump, and against a permanently empty
+decoder pool it always misses. See ``PD_DECODER_L1_BASELINE``.
 """
 
 # Standard
@@ -84,6 +93,11 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# True only on the mp-pd-pd-apc-baseline branch: the decoder-L1 loop
+# (store-through + alloc-time L1 dedup) is structurally disabled here.
+# Node-side pre-flight: import this module and assert this flag.
+PD_DECODER_L1_BASELINE: bool = True
 
 
 class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
@@ -149,13 +163,26 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 f"{PDEngine.VALID_SAVE_POLICIES}, got "
                 f"{extra.get('pd_save_policy')!r}"
             )
-        # Step 6: decoder-side store-through (persist the PD-landed
-        # prefix into the decoder's own LMCache server) and the
-        # alloc-time L1 dedup (skip re-transmission of chunks the
-        # decoder can serve from its own L1). Both degrade to today's
-        # behavior when off or when their plumbing errors.
-        self._pd_store_through = bool(extra.get("pd_store_through", True))
-        self._pd_alloc_check_l1 = bool(extra.get("pd_alloc_check_l1", True))
+        # Baseline branch: the decoder-L1 loop is structurally off.
+        # The decoder serves every request from APC plus arrived PD
+        # chunks only. Nothing ever writes the decoder's L1 pool (the
+        # upstream store path never runs on a kv_consumer), so the
+        # decoder-side L1 lookup always misses and the ledger's L1 leg
+        # stays 0; without the alloc-time L1 oracle the receiver never
+        # reports L1-covered chunks, so the producer ships its full
+        # paged-pool coverage on every request (no L1-based
+        # incremental transfer). The upstream L1 lookup is kept: it is
+        # the async-wait pump, and a miss costs the same ZMQ round
+        # trip as a cold round. Config keys warn and are ignored.
+        for key in ("pd_store_through", "pd_alloc_check_l1"):
+            if extra.get(key):
+                logger.warning(
+                    "PD+APC baseline branch: %s is ignored (the "
+                    "decoder-L1 loop is structurally disabled here)",
+                    key,
+                )
+        self._pd_store_through = False
+        self._pd_alloc_check_l1 = False
         # Router-orchestrated PD (1P1D static): the producer's delivery
         # peer comes from config, never from per-request params.
         self._pd_kv_role = (
