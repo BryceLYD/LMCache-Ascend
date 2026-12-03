@@ -80,6 +80,7 @@ from lmcache_ascend.integration.vllm.pd_engine import (
     PDLoadInstruction,
     PDSendInstruction,
     PDTransferSpec,
+    _key_str,
     build_pd_chunk_db,
 )
 from lmcache_ascend.v1.mp_pd import RequestLedger
@@ -497,7 +498,14 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         engine = self._pd_engine
         if engine is None or engine.pd_role != "receiver":
             return
-        self._pd_arrived_pending.extend(engine.drain_arrived_keys())
+        newly_arrived = engine.drain_arrived_keys()
+        if newly_arrived:
+            logger.debug(
+                "PD RECV: %d new chunks observed by the worker (first %s)",
+                len(newly_arrived),
+                newly_arrived[0],
+            )
+        self._pd_arrived_pending.extend(newly_arrived)
         self._pd_removed_pending.extend(engine.drain_removed_keys())
         metadata = self._get_connector_metadata()
         for req_meta in getattr(metadata, "requests", None) or []:
@@ -970,6 +978,24 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             return False
         if pd_tokens <= l1_tokens:
             self._pd_pending_since.pop(request.request_id, None)
+            # The request proceeds to a local recompute. Name the cause:
+            # a PD request that observed nothing means its chunks never
+            # reached the receive buffer (or were skipped by a dedup).
+            first = next(
+                iter(self._pd_key_db.process_tokens(request.all_token_ids)),
+                None,
+            )
+            logger.info(
+                "MP+PD: req %s PD arrival not observed (%d tokens, "
+                "L1=%d); recomputing locally. First chunk key in the "
+                "arrived set: %s (the set holds %d keys)",
+                request.request_id,
+                pd_tokens,
+                l1_tokens,
+                first is not None
+                and _key_str(first[2]) in self._pd_arrived,
+                len(self._pd_arrived),
+            )
             return False
         prompt = request.num_prompt_tokens
         expected = prompt if self._pd_save_unfull_chunk else (

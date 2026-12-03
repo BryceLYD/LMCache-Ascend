@@ -195,6 +195,13 @@ class AscendPDReceiverMixin:
             already_sent_indexes = sorted(
                 set(already_sent_indexes) | l1_indexes
             )
+        logger.debug(
+            "PD RECV: %d chunks requested, %d already in the receive "
+            "buffer, %d to allocate",
+            total_allocs,
+            len(already_sent_indexes),
+            len(new_indexes),
+        )
 
         remote_buffer_uuids: list[str] = []
         remote_mem_indexes: list[int] = []
