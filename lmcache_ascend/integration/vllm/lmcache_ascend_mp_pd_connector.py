@@ -753,7 +753,7 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             None,
         )
         if kv_role == "kv_producer":
-            instructions = self._pd_build_send_instructions()
+            instructions = self._pd_build_send_instructions(scheduler_output)
             if instructions:
                 metadata.pd_send_instructions = instructions
         else:
@@ -1009,7 +1009,7 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             self._ledgers[request_id] = ledger
         return ledger
 
-    def _pd_build_send_instructions(self) -> list:
+    def _pd_build_send_instructions(self, scheduler_output) -> list:
         """Compute this step's PD send ranges (发货单 execution orders).
 
         The covered reach is the L1-loaded prefix plus the newly
@@ -1024,6 +1024,12 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
 
         Ranges are aligned to the PD chunk size (the unit the chunk
         keys and the token database are built from).
+
+        Only a step that schedules the request produces its orders. An
+        idle step (the request waiting for its async L1 load) never
+        dispatches to the worker, so an order built there would be
+        dropped while ``sent_end`` still advanced, and the range it
+        covered would never be shipped.
         """
         if not self._pd_specs:
             logger.debug(
@@ -1044,6 +1050,13 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                     "MP+PD send: req %s has a spec but no tracker yet",
                     req_id,
                 )
+                continue
+            # An order is only worth building on a step that dispatches
+            # to the worker with this request in it.
+            scheduled = (
+                getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+            ).get(req_id, 0)
+            if scheduled <= 0:
                 continue
             handled = min(
                 tracker.num_lmcache_hit_tokens + tracker.num_scheduled_tokens,
