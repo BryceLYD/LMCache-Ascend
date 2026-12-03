@@ -836,7 +836,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         trackers = getattr(self, "request_trackers", None) or {}
         tracker = trackers.get(request.request_id)
         l1_tokens = tracker.num_lmcache_hit_tokens if tracker else 0
-        pd_tokens = self._pd_union_prefix(request, l1_tokens)
+        pd_tokens = self._pd_union_prefix(
+            request, l1_tokens, num_computed_tokens
+        )
         if self._pd_maybe_wait_for_arrival(
             request, l1_tokens, pd_tokens
         ):
@@ -1100,17 +1102,22 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         }
         return group_block_ids.get(0, []), group_block_ids
 
-    def _pd_union_prefix(self, request: "Request", l1_tokens: int) -> int:
-        """How far the union of (L1 hit + arrived PD chunks) reaches.
+    def _pd_union_prefix(
+        self, request: "Request", l1_tokens: int, apc_tokens: int = 0
+    ) -> int:
+        """How far the arrived PD chunks reach beyond the local cover.
 
-        The producer only sends chunks beyond its own skip, so the PD
-        buffer is generally NOT a prefix from token 0. The walk starts
-        at the L1 reach (which covers the hole below the producer's
-        skip) and counts consecutive arrived chunks; the ledger's
-        ``pd_tokens`` is then this union end, which makes the PD_IN
-        segment exactly the arrived range beyond L1.
+        The producer may skip its own L1 hit, so the receive buffer is
+        generally NOT a prefix from token 0. The walk starts at the
+        chunk that contains the decoder's own reach -- the longer of the
+        L1 hit and the engine's APC reach -- and counts consecutive
+        arrived chunks from there. The ledger's ``pd_tokens`` is then
+        this union end, which makes the PD_IN segment exactly the
+        arrived range beyond the local cover. ``0`` when the chunk at
+        that point has not arrived: nothing can be taken from the buffer
+        across a gap below it.
 
-        Spec-free by design: arrivals are matched by content — the
+        Spec-free by design: arrivals are matched by content -- the
         chunk keys derived from this request's own tokens are exactly
         the keys the producer transferred, so the decode leg works
         identically behind any router or proxy.
@@ -1119,18 +1126,17 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             return 0
         token_ids = request.all_token_ids
         chunk = self._pd_chunk_size
-        pos = l1_tokens // chunk * chunk
-        reached = pos
+        base = max(l1_tokens, apc_tokens) // chunk * chunk
+        reached = 0
         for start, end, key in self._pd_key_db.process_tokens(
             tokens=token_ids
         ):
-            if start < pos:
+            if start < base:
                 continue
             key_str = key if isinstance(key, str) else key.to_string()
-            if key_str in self._pd_arrived:
-                reached = end
-            else:
+            if key_str not in self._pd_arrived:
                 break
+            reached = end
         return reached
 
     def _pd_inject_store_through(self, metadata, scheduler_output) -> None:
