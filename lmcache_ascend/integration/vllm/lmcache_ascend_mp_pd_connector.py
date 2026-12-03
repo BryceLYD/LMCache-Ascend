@@ -219,6 +219,14 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self._pd_key_db = None
         self._pd_chunk_size = 0
         self._pd_load_issued: set[str] = set()
+        # Liveness bound: a load order that was issued but never
+        # acknowledged (no landing, no worker report, request never
+        # scheduled) is failed closed to a local recompute after
+        # this many seconds (0 disables).
+        self._pd_load_timeout = float(
+            extra.get("pd_load_timeout", 10.0)
+        )
+        self._pd_load_issued_at: dict[str, float] = {}
         # Shared null (sentinel) block id, captured from vLLM's
         # block pool at the first allocation that shows one.
         # The hybrid load fails closed when the restore-point
@@ -542,6 +550,17 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             if getattr(req_meta, "direction", None) == "RETRIEVE"
         }
         for instr in getattr(metadata, "pd_load_instructions", None) or []:
+            if instr.recompute:
+                # A liveness order: the load was never acknowledged,
+                # so hand the request's blocks back as failed.
+                self._pd_failed_blocks.update(instr.block_ids)
+                self._pd_note_load_done(
+                    instr.request_id,
+                    suppress_recving=(
+                        instr.request_id in l1_retrieve_reqs
+                    ),
+                )
+                continue
             try:
                 failed, landed_end = engine.execute_pd_load(
                     instr, kvcaches
@@ -766,6 +785,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 metadata.pd_send_instructions = instructions
         else:
             load_instructions = self._pd_build_load_instructions()
+            stale = self._pd_stale_load_orders()
+            if stale:
+                load_instructions = list(load_instructions) + stale
             if load_instructions:
                 metadata.pd_load_instructions = load_instructions
             self._pd_inject_store_through(metadata, scheduler_output)
@@ -774,6 +796,15 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         super().update_connector_output(connector_output)
         raw_recving = getattr(connector_output, "finished_recving", None)
+        # A worker report, a confirmed landing or a request that got
+        # compute tokens ends the liveness watch.
+        for req_id in list(self._pd_load_issued_at):
+            if (
+                req_id in (raw_recving or ())
+                or req_id in self._pd_scheduled_reqs
+                or self._pd_landed.get(req_id, 0) > 0
+            ):
+                self._pd_load_issued_at.pop(req_id, None)
         if raw_recving:
             # vLLM processes this output right after this call
             # (_update_from_kv_xfer_finished) and asserts every
@@ -907,6 +938,7 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self._ledgers.pop(request.request_id, None)
         self._pd_specs.pop(request.request_id, None)
         self._pd_load_issued.discard(request.request_id)
+        self._pd_load_issued_at.pop(request.request_id, None)
         self._pd_recv_reported.discard(request.request_id)
         self._pd_scheduled_reqs.discard(request.request_id)
         self._pd_landed.pop(request.request_id, None)
@@ -1384,7 +1416,63 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 )
             )
             self._pd_load_issued.add(req_id)
+            self._pd_load_issued_at[req_id] = time.monotonic()
         return instructions
+
+    def _pd_stale_load_orders(self) -> list:
+        """Recompute orders for loads that were never acknowledged.
+
+        ``_pd_build_load_instructions`` issues a request's load order
+        once. If the worker never runs it, nothing reports the
+        request back to vLLM and it waits for remote KV forever.
+        Past ``pd_load_timeout`` the order is re-sent as a recompute
+        order: the worker marks the request's blocks as failed so
+        vLLM recomputes them locally.
+        """
+        if self._pd_load_timeout <= 0 or not self._pd_load_issued_at:
+            return []
+        now = time.monotonic()
+        trackers = getattr(self, "request_trackers", None) or {}
+        orders: list = []
+        for req_id, issued in list(self._pd_load_issued_at.items()):
+            if now - issued < self._pd_load_timeout:
+                continue
+            tracker = trackers.get(req_id)
+            block_ids, group_block_ids = self._group_block_ids(
+                getattr(tracker, "allocated_block_ids", None) or {}
+            )
+            self._pd_load_issued_at.pop(req_id, None)
+            if block_ids is None:
+                logger.warning(
+                    "MP+PD: req %s PD load not acknowledged %.1fs after "
+                    "its order and the request has no allocated blocks",
+                    req_id,
+                    now - issued,
+                )
+                continue
+            logger.warning(
+                "MP+PD: req %s PD load not acknowledged %.1fs after "
+                "its order (landed=%d, %d blocks); failing closed "
+                "to recompute",
+                req_id,
+                now - issued,
+                self._pd_landed.get(req_id, 0),
+                len(block_ids),
+            )
+            orders.append(
+                PDLoadInstruction(
+                    request_id=req_id,
+                    token_ids=tracker.get_token_ids(),
+                    block_ids=block_ids,
+                    group_block_ids=group_block_ids,
+                    block_size=self._vllm_config.cache_config.block_size,
+                    start=0,
+                    end=0,
+                    null_block_id=self._pd_null_block_id,
+                    recompute=True,
+                )
+            )
+        return orders
 
     def _sync_ledger_from_tracker(
         self, request: "Request", num_computed_tokens: int

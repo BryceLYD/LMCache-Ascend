@@ -192,6 +192,11 @@ class PDLoadInstruction:
     # pool. A restore-point state slot landing on the null block
     # would silently lose the state, so the load fails closed.
     null_block_id: Optional[int] = None
+    # Liveness order: the scheduler issued this request's load
+    # but the worker never acknowledged it. The worker hands the
+    # request's blocks back as failed so vLLM recomputes them
+    # instead of waiting forever.
+    recompute: bool = False
 
 
 def _key_str(key) -> str:
