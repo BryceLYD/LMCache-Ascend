@@ -75,6 +75,7 @@ from lmcache_ascend.integration.vllm.pd_engine import (
     build_pd_chunk_db,
 )
 from lmcache_ascend.v1.mp_pd import RequestLedger
+from lmcache_ascend.v1.mp_pd.trace import RequestTracer, trace_line
 import lmcache_ascend  # noqa: F401
 
 if TYPE_CHECKING:
@@ -200,6 +201,12 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             extra.get("pd_load_timeout", 10.0)
         )
         self._pd_load_issued_at: dict[str, float] = {}
+        # Latency tracing of the per-request critical path
+        # (``pd_trace``); a no-op while disabled. The step counters
+        # pair a request's first compute step with its output.
+        self._trace = RequestTracer(bool(extra.get("pd_trace", False)))
+        self._trace_step_seq = 0
+        self._trace_steps_done = 0
         # Shared null (sentinel) block id, captured from vLLM's
         # block pool at the first allocation that shows one.
         # The hybrid load fails closed when the restore-point
@@ -406,10 +413,13 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
 
     def wait_for_save(self):
         self._pd_maybe_suppress_l1_stores()
+        started = time.perf_counter()
         try:
             super().wait_for_save()
+            store_reqs = self._trace_l1_reqs("STORE")
         finally:
             self._pd_restore_l1_stores()
+        self._trace_log_step("l1_store_submit", store_reqs, started)
         if self._pd_engine is None or self._pd_kv_caches is None:
             return
         self._pd_execute_send_instructions(self._get_connector_metadata())
@@ -417,7 +427,22 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
     def _pd_execute_send_instructions(self, metadata) -> None:
         for instr in getattr(metadata, "pd_send_instructions", None) or []:
             try:
+                started = time.perf_counter()
                 self._pd_engine.execute_send(instr, self._pd_kv_caches)
+                if self._trace.enabled:
+                    logger.info(
+                        trace_line(
+                            side="P",
+                            role="worker",
+                            rank=self._trace_rank(),
+                            kind="pd_send",
+                            req=instr.req_id,
+                            start=instr.start,
+                            end=instr.end,
+                            ms=(time.perf_counter() - started) * 1000.0,
+                            **(self._pd_engine.last_send_timing or {}),
+                        )
+                    )
             except Exception:
                 logger.exception(
                     "PD send failed for req %s [%d,%d); the receiver "
@@ -475,7 +500,12 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self._pd_suppressed_requests = None
 
     def start_load_kv(self, forward_context, **kwargs: Any) -> None:
+        started = time.perf_counter()
         super().start_load_kv(forward_context, **kwargs)
+        retrieve_reqs = self._trace_l1_reqs("RETRIEVE")
+        self._trace_log_step("l1_retrieve_submit", retrieve_reqs, started)
+        for req_id in retrieve_reqs:
+            self._trace.mark(req_id, "ret_submit")
         engine = self._pd_engine
         if engine is None or engine.pd_role != "receiver":
             return
@@ -535,9 +565,29 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 )
                 continue
             try:
+                started = time.perf_counter()
                 failed, landed_end = engine.execute_pd_load(
                     instr, kvcaches
                 )
+                if self._trace.enabled:
+                    logger.info(
+                        trace_line(
+                            side="D",
+                            role="worker",
+                            rank=self._trace_rank(),
+                            kind="pd_load",
+                            req=instr.request_id,
+                            chunks=(
+                                instr.end
+                                - instr.start
+                                + engine.chunk_size
+                                - 1
+                            ) // engine.chunk_size,
+                            tokens=instr.end - instr.start,
+                            landed=landed_end,
+                            ms=(time.perf_counter() - started) * 1000.0,
+                        )
+                    )
                 if failed:
                     self._pd_failed_blocks.update(failed)
                 if landed_end > self._pd_loaded_pending.get(
@@ -609,6 +659,21 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         sending, recving = super().get_finished(finished_req_ids)
+        if self._trace.enabled:
+            for req_id in recving or ():
+                if self._trace.has(req_id, "ret_submit"):
+                    self._trace.mark(req_id, "ret_done")
+                    logger.info(
+                        trace_line(
+                            side=self._trace_side(),
+                            role="worker",
+                            rank=self._trace_rank(),
+                            kind="l1_retrieve_done",
+                            req=req_id,
+                            ms=self._trace.ms(req_id, "ret_submit", "ret_done"),
+                        )
+                    )
+                    self._trace.drop(req_id)
         if self._pd_load_done:
             done = self._pd_load_done
             self._pd_load_done = set()
@@ -709,6 +774,8 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         super().update_state_after_alloc(
             request, blocks, num_external_tokens
         )
+        self._trace.mark(request.request_id, "alloc")
+        self._trace.set(request.request_id, "ext", num_external_tokens)
         self._pd_maybe_capture_spec(request)
 
     def _pd_capture_null_block_id(self, blocks) -> None:
@@ -742,11 +809,15 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self, scheduler_output: "SchedulerOutput"
     ) -> "KVConnectorMetadata":
         metadata = super().build_connector_meta(scheduler_output)
+        self._trace_step_seq += 1
+        step = self._trace_step_seq
         for req_id, num in (
             getattr(scheduler_output, "num_scheduled_tokens", None) or {}
         ).items():
             if num > 0:
                 self._pd_scheduled_reqs.add(req_id)
+                if self._trace.set_once(req_id, "sched_step", step):
+                    self._trace.mark(req_id, "sched")
         kv_role = getattr(
             getattr(self._vllm_config, "kv_transfer_config", None),
             "kv_role",
@@ -769,6 +840,7 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         super().update_connector_output(connector_output)
         raw_recving = getattr(connector_output, "finished_recving", None)
+        self._trace_on_output(raw_recving)
         # A worker report, a confirmed landing or a request that got
         # compute tokens ends the liveness watch.
         for req_id in list(self._pd_load_issued_at):
@@ -844,9 +916,13 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
     ) -> tuple[Optional[int], bool]:
         # The 发货单 may first appear here, before any allocation.
         self._pd_maybe_capture_spec(request)
+        self._trace.mark(request.request_id, "seen")
         result = super().get_num_new_matched_tokens(
             request, num_computed_tokens
         )
+        if result[0] is not None:
+            # The upstream L1 lookup has resolved for this request.
+            self._trace.mark(request.request_id, "lookup_done")
         if self._pd_key_db is None or result[0] is None:
             # PD not configured, or the L1 lookup is still pending:
             # upstream semantics unchanged (None retried by vLLM).
@@ -908,6 +984,10 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
         result = super().request_finished(request, block_ids)
+        if self._trace.enabled:
+            if self._pd_kv_role == "kv_producer":
+                self._trace_emit_producer(request.request_id)
+            self._trace.drop(request.request_id)
         self._ledgers.pop(request.request_id, None)
         self._pd_specs.pop(request.request_id, None)
         self._pd_load_issued.discard(request.request_id)
@@ -921,6 +1001,118 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
     # ==============================
     # Helpers
     # ==============================
+
+    # ==============================
+    # Latency tracing (``pd_trace``)
+    # ==============================
+
+    def _trace_side(self) -> str:
+        return "P" if self._pd_kv_role == "kv_producer" else "D"
+
+    def _trace_rank(self):
+        backend = getattr(self._pd_engine, "backend", None)
+        return getattr(backend, "tp_rank", None)
+
+    def _trace_l1_reqs(self, direction: str) -> list:
+        """Request ids with an upstream L1 op of ``direction`` this step."""
+        if not self._trace.enabled:
+            return []
+        metadata = self._get_connector_metadata()
+        return [
+            req_meta.request_id
+            for req_meta in getattr(metadata, "requests", None) or []
+            if getattr(req_meta, "direction", None) == direction
+        ]
+
+    def _trace_log_step(self, kind: str, reqs: list, started: float) -> None:
+        """Trace record for work a step did for ``reqs`` (shared time)."""
+        if not self._trace.enabled or not reqs:
+            return
+        logger.info(
+            trace_line(
+                side=self._trace_side(),
+                role="worker",
+                rank=self._trace_rank(),
+                kind=kind,
+                reqs=",".join(reqs),
+                ms=(time.perf_counter() - started) * 1000.0,
+            )
+        )
+
+    def _trace_on_output(self, raw_recving) -> None:
+        """Latency tracing at each executed step's output (scheduler).
+
+        A request reported by a worker as released from its KV wait is
+        marked here. Its first compute step is the one whose
+        ``build_connector_meta`` first scheduled it (``sched_step``);
+        that step is complete once as many step outputs have been
+        processed, and on the decoder that output carries its first
+        token, so the decoder's request record is emitted here.
+        """
+        if not self._trace.enabled:
+            return
+        for req_id in raw_recving or ():
+            self._trace.mark(req_id, "released")
+        self._trace_steps_done += 1
+        if self._pd_kv_role != "kv_consumer":
+            return
+        for req_id in self._trace.request_ids():
+            step = self._trace.get(req_id, "sched_step")
+            if (
+                step is None
+                or step > self._trace_steps_done
+                or self._trace.has(req_id, "step1")
+            ):
+                continue
+            self._trace.mark(req_id, "step1")
+            self._trace_emit_decoder(req_id)
+
+    def _trace_emit_decoder(self, req_id: str) -> None:
+        """Emit the decoder's request record (its first token is out)."""
+        trace = self._trace
+        ledger = self._ledgers.get(req_id)
+        ready = "released" if trace.has(req_id, "released") else "alloc"
+        logger.info(
+            trace_line(
+                side="D",
+                role="sched",
+                kind="request",
+                req=req_id,
+                lookup_ms=trace.ms(req_id, "seen", "lookup_done"),
+                to_alloc_ms=trace.ms(req_id, "seen", "alloc"),
+                kv_load_wait_ms=trace.ms(req_id, "alloc", "released"),
+                queue_ms=trace.ms(req_id, ready, "sched"),
+                first_step_ms=trace.ms(req_id, "sched", "step1"),
+                ttft_ms=trace.ms(req_id, "seen", "step1"),
+                apc=ledger.apc_tokens if ledger else None,
+                l1=ledger.l1_tokens if ledger else None,
+                pd=ledger.pd_tokens if ledger else None,
+                ext=trace.get(req_id, "ext"),
+            )
+        )
+        trace.drop(req_id)
+
+    def _trace_emit_producer(self, req_id: str) -> None:
+        """Emit the producer's request record (its prefill is done)."""
+        trace = self._trace
+        trace.mark(req_id, "finish")
+        ready = "released" if trace.has(req_id, "released") else "alloc"
+        logger.info(
+            trace_line(
+                side="P",
+                role="sched",
+                kind="request",
+                req=req_id,
+                lookup_ms=trace.ms(req_id, "seen", "lookup_done"),
+                to_alloc_ms=trace.ms(req_id, "seen", "alloc"),
+                retrieve_wait_ms=trace.ms(req_id, "alloc", "released"),
+                queue_ms=trace.ms(req_id, ready, "sched"),
+                sched_to_finish_ms=trace.ms(req_id, "sched", "finish"),
+                total_ms=trace.ms(req_id, "seen", "finish"),
+                ext=trace.get(req_id, "ext"),
+            )
+        )
+        trace.drop(req_id)
 
     def _pd_peer_configured(self) -> bool:
         return bool(

@@ -488,7 +488,14 @@ class AscendPDSenderMixin:
         alloc_request = self._get_remote_alloc_request(
             keys, memory_objs, transfer_spec
         )
+        trace = getattr(self, "trace_enabled", False)
+        alloc_started = time.perf_counter()
         alloc_response = self._remote_allocate(receiver_id, alloc_request)
+        if trace:
+            self.last_push_timing = {
+                "alloc_ms": (time.perf_counter() - alloc_started) * 1000.0,
+                "write_ms": None,
+            }
 
         if alloc_response.alloc_failed:
             # Receiver could not allocate — release all pinned
@@ -532,10 +539,15 @@ class AscendPDSenderMixin:
                 send_mem_indexes,
             )
 
+            write_started = time.perf_counter()
             self.transfer_channel.batched_write(
                 objects=mem_objs_to_send,
                 transfer_spec=channel_transfer_spec,
             )
+            if trace:
+                self.last_push_timing["write_ms"] = (
+                    (time.perf_counter() - write_started) * 1000.0
+                )
 
             release_memory_objects(mem_objs_to_send)
         else:

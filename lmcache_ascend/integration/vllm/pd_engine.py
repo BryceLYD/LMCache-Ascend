@@ -460,6 +460,9 @@ class PDEngine:
         self.npu_connector: Optional[Any] = None
         self.fmt: Optional[Any] = None
         self.assembled = False
+        # Latency tracing (``pd_trace``): the last send's breakdown.
+        self.trace_enabled = bool(self._extra.get("pd_trace", False))
+        self.last_send_timing: Optional[dict] = None
         self._l1_oracle: Optional[L1QueryOracle] = None
 
     @classmethod
@@ -710,6 +713,7 @@ class PDEngine:
     ) -> None:
         """Copy [instr.start, instr.end) out of vLLM's paged pool and
         submit the chunks to the receiver named on the instruction."""
+        self.last_send_timing = None
         if self.backend is None or self.token_db is None:
             logger.error("PD engine not assembled; dropping send for %s", instr.req_id)
             return
@@ -780,6 +784,7 @@ class PDEngine:
             starts = starts[: len(objs)]
             ends = ends[: len(objs)]
 
+        gather_started = time.perf_counter()
         slots = []
         block_ids = instr.block_ids
         block_size = instr.block_size
@@ -829,6 +834,7 @@ class PDEngine:
                 objs[-1:], ends[-1:], kvcaches, rec_group,
                 rec_block_ids, rec_tpb,
             )
+        gather_ms = (time.perf_counter() - gather_started) * 1000.0
         if isinstance(result, float):
             logger.debug(
                 "PD copy-out for req %s: %d chunks in %.3fs",
@@ -843,12 +849,24 @@ class PDEngine:
         # the push sub-method's own up/down pair is net zero, and this
         # final release retires the allocate() reference on every path
         # (sent, already-sent, alloc-failed, backoff-skip, exception).
+        self.backend.trace_enabled = self.trace_enabled
+        submit_started = time.perf_counter()
         try:
             self.backend.batched_submit_put_task(
                 keys, objs, transfer_spec=instr
             )
         finally:
             release_memory_objects(objs)
+        if self.trace_enabled:
+            push = getattr(self.backend, "last_push_timing", None) or {}
+            self.last_send_timing = {
+                "chunks": len(objs),
+                "gather_ms": gather_ms,
+                "alloc_ms": push.get("alloc_ms"),
+                "write_ms": push.get("write_ms"),
+                "submit_ms": (time.perf_counter() - submit_started)
+                * 1000.0,
+            }
         logger.info(
             "PD SEND req=%s range=[%d,%d) chunks=%d tokens=%d",
             instr.req_id,
