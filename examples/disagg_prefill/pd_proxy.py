@@ -199,6 +199,25 @@ async def stream_service_response(
             yield chunk
 
 
+def trace_line(**fields) -> str:
+    """One machine-readable latency record: ``PDTRACE key=value ...``.
+
+    Same format as ``lmcache_ascend.v1.mp_pd.trace.trace_line``. This
+    proxy runs in its own venv without lmcache_ascend, so it cannot
+    import that module.
+    """
+    parts = ["PDTRACE"]
+    for key, value in fields.items():
+        if value is None:
+            text = "-"
+        elif isinstance(value, float):
+            text = f"{value:.3f}"
+        else:
+            text = str(value)
+        parts.append(f"{key}={text}")
+    return " ".join(parts)
+
+
 async def _handle_disagg_request(request: Request, endpoint: str):
     """Common handler: prefill leg (max_tokens=1) then decode leg."""
     req_data = await request.json()
@@ -241,20 +260,49 @@ async def _handle_disagg_request(request: Request, endpoint: str):
                 decode_client.client, endpoint, req_data
             ):
                 if first_chunk:
+                    now = time.monotonic()
                     logger.info(
                         "Request %s: decode first chunk +%.2fms after"
                         " prefill leg",
                         request_id,
-                        (time.monotonic() - prefill_done) * 1000,
+                        (now - prefill_done) * 1000,
+                    )
+                    logger.info(
+                        trace_line(
+                            side="proxy",
+                            kind="first_chunk",
+                            req=request_id,
+                            prefill_leg_ms=(prefill_done - send_time) * 1000.0,
+                            decode_first_ms=(now - prefill_done) * 1000.0,
+                        )
                     )
                     first_chunk = False
                 yield chunk
+            logger.info(
+                trace_line(
+                    side="proxy",
+                    kind="done",
+                    req=request_id,
+                    stream=1,
+                    total_ms=(time.monotonic() - send_time) * 1000.0,
+                )
+            )
 
         return StreamingResponse(
             generate_stream(), media_type="application/json"
         )
     response = await send_request_to_decoder(
         decode_client.client, endpoint, req_data
+    )
+    logger.info(
+        trace_line(
+            side="proxy",
+            kind="done",
+            req=request_id,
+            stream=0,
+            prefill_leg_ms=(prefill_done - send_time) * 1000.0,
+            total_ms=(time.monotonic() - send_time) * 1000.0,
+        )
     )
     return JSONResponse(content=response.json())
 
