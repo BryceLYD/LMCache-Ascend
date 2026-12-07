@@ -9,8 +9,12 @@ count, mean, p50, p90 and max of every ``*_ms`` field, grouped by side
 
 Example::
 
-    python pd_trace_summary.py p.log d.log proxy.log
+    python pd_trace_summary.py p.trace d.trace proxy.trace
     cat d.log | python pd_trace_summary.py --by-rank
+
+``p.trace`` and ``d.trace`` are files named by ``pd_trace_file`` on the
+two engines and ``proxy.trace`` the proxy's ``--trace-file``; a plain
+engine log works as well when the records were left in it.
 
 Each TP worker writes its own ``pd_send`` / ``pd_load`` records for the
 same request; they are aggregated together unless ``--by-rank`` is given.

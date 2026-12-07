@@ -75,7 +75,7 @@ from lmcache_ascend.integration.vllm.pd_engine import (
     build_pd_chunk_db,
 )
 from lmcache_ascend.v1.mp_pd import RequestLedger
-from lmcache_ascend.v1.mp_pd.trace import RequestTracer, trace_line
+from lmcache_ascend.v1.mp_pd.trace import RequestTracer
 import lmcache_ascend  # noqa: F401
 
 if TYPE_CHECKING:
@@ -202,9 +202,16 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         )
         self._pd_load_issued_at: dict[str, float] = {}
         # Latency tracing of the per-request critical path
-        # (``pd_trace``); a no-op while disabled. The step counters
+        # (``pd_trace``); a no-op while disabled. ``pd_trace_file``
+        # sends the records to a file instead of the engine log. The
+        # step counters
         # pair a request's first compute step with its output.
-        self._trace = RequestTracer(bool(extra.get("pd_trace", False)))
+        self._trace = RequestTracer(
+            bool(extra.get("pd_trace", False)),
+            str(extra.get("pd_trace_file", "") or ""),
+            logger.info,
+            logger.warning,
+        )
         self._trace_step_seq = 0
         self._trace_steps_done = 0
         # Shared null (sentinel) block id, captured from vLLM's
@@ -430,18 +437,16 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 started = time.perf_counter()
                 self._pd_engine.execute_send(instr, self._pd_kv_caches)
                 if self._trace.enabled:
-                    logger.info(
-                        trace_line(
-                            side="P",
-                            role="worker",
-                            rank=self._trace_rank(),
-                            kind="pd_send",
-                            req=instr.req_id,
-                            start=instr.start,
-                            end=instr.end,
-                            ms=(time.perf_counter() - started) * 1000.0,
-                            **(self._pd_engine.last_send_timing or {}),
-                        )
+                    self._trace.emit(
+                        side="P",
+                        role="worker",
+                        rank=self._trace_rank(),
+                        kind="pd_send",
+                        req=instr.req_id,
+                        start=instr.start,
+                        end=instr.end,
+                        ms=(time.perf_counter() - started) * 1000.0,
+                        **(self._pd_engine.last_send_timing or {}),
                     )
             except Exception:
                 logger.exception(
@@ -570,23 +575,21 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                     instr, kvcaches
                 )
                 if self._trace.enabled:
-                    logger.info(
-                        trace_line(
-                            side="D",
-                            role="worker",
-                            rank=self._trace_rank(),
-                            kind="pd_load",
-                            req=instr.request_id,
-                            chunks=(
-                                instr.end
-                                - instr.start
-                                + engine.chunk_size
-                                - 1
-                            ) // engine.chunk_size,
-                            tokens=instr.end - instr.start,
-                            landed=landed_end,
-                            ms=(time.perf_counter() - started) * 1000.0,
-                        )
+                    self._trace.emit(
+                        side="D",
+                        role="worker",
+                        rank=self._trace_rank(),
+                        kind="pd_load",
+                        req=instr.request_id,
+                        chunks=(
+                            instr.end
+                            - instr.start
+                            + engine.chunk_size
+                            - 1
+                        ) // engine.chunk_size,
+                        tokens=instr.end - instr.start,
+                        landed=landed_end,
+                        ms=(time.perf_counter() - started) * 1000.0,
                     )
                 if failed:
                     self._pd_failed_blocks.update(failed)
@@ -663,15 +666,13 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             for req_id in recving or ():
                 if self._trace.has(req_id, "ret_submit"):
                     self._trace.mark(req_id, "ret_done")
-                    logger.info(
-                        trace_line(
-                            side=self._trace_side(),
-                            role="worker",
-                            rank=self._trace_rank(),
-                            kind="l1_retrieve_done",
-                            req=req_id,
-                            ms=self._trace.ms(req_id, "ret_submit", "ret_done"),
-                        )
+                    self._trace.emit(
+                        side=self._trace_side(),
+                        role="worker",
+                        rank=self._trace_rank(),
+                        kind="l1_retrieve_done",
+                        req=req_id,
+                        ms=self._trace.ms(req_id, "ret_submit", "ret_done"),
                     )
                     self._trace.drop(req_id)
         if self._pd_load_done:
@@ -1028,15 +1029,13 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         """Trace record for work a step did for ``reqs`` (shared time)."""
         if not self._trace.enabled or not reqs:
             return
-        logger.info(
-            trace_line(
-                side=self._trace_side(),
-                role="worker",
-                rank=self._trace_rank(),
-                kind=kind,
-                reqs=",".join(reqs),
-                ms=(time.perf_counter() - started) * 1000.0,
-            )
+        self._trace.emit(
+            side=self._trace_side(),
+            role="worker",
+            rank=self._trace_rank(),
+            kind=kind,
+            reqs=",".join(reqs),
+            ms=(time.perf_counter() - started) * 1000.0,
         )
 
     def _trace_on_output(self, raw_recving) -> None:
@@ -1072,23 +1071,21 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         trace = self._trace
         ledger = self._ledgers.get(req_id)
         ready = "released" if trace.has(req_id, "released") else "alloc"
-        logger.info(
-            trace_line(
-                side="D",
-                role="sched",
-                kind="request",
-                req=req_id,
-                lookup_ms=trace.ms(req_id, "seen", "lookup_done"),
-                to_alloc_ms=trace.ms(req_id, "seen", "alloc"),
-                kv_load_wait_ms=trace.ms(req_id, "alloc", "released"),
-                queue_ms=trace.ms(req_id, ready, "sched"),
-                first_step_ms=trace.ms(req_id, "sched", "step1"),
-                ttft_ms=trace.ms(req_id, "seen", "step1"),
-                apc=ledger.apc_tokens if ledger else None,
-                l1=ledger.l1_tokens if ledger else None,
-                pd=ledger.pd_tokens if ledger else None,
-                ext=trace.get(req_id, "ext"),
-            )
+        self._trace.emit(
+            side="D",
+            role="sched",
+            kind="request",
+            req=req_id,
+            lookup_ms=trace.ms(req_id, "seen", "lookup_done"),
+            to_alloc_ms=trace.ms(req_id, "seen", "alloc"),
+            kv_load_wait_ms=trace.ms(req_id, "alloc", "released"),
+            queue_ms=trace.ms(req_id, ready, "sched"),
+            first_step_ms=trace.ms(req_id, "sched", "step1"),
+            ttft_ms=trace.ms(req_id, "seen", "step1"),
+            apc=ledger.apc_tokens if ledger else None,
+            l1=ledger.l1_tokens if ledger else None,
+            pd=ledger.pd_tokens if ledger else None,
+            ext=trace.get(req_id, "ext"),
         )
         trace.drop(req_id)
 
@@ -1097,20 +1094,18 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         trace = self._trace
         trace.mark(req_id, "finish")
         ready = "released" if trace.has(req_id, "released") else "alloc"
-        logger.info(
-            trace_line(
-                side="P",
-                role="sched",
-                kind="request",
-                req=req_id,
-                lookup_ms=trace.ms(req_id, "seen", "lookup_done"),
-                to_alloc_ms=trace.ms(req_id, "seen", "alloc"),
-                retrieve_wait_ms=trace.ms(req_id, "alloc", "released"),
-                queue_ms=trace.ms(req_id, ready, "sched"),
-                sched_to_finish_ms=trace.ms(req_id, "sched", "finish"),
-                total_ms=trace.ms(req_id, "seen", "finish"),
-                ext=trace.get(req_id, "ext"),
-            )
+        self._trace.emit(
+            side="P",
+            role="sched",
+            kind="request",
+            req=req_id,
+            lookup_ms=trace.ms(req_id, "seen", "lookup_done"),
+            to_alloc_ms=trace.ms(req_id, "seen", "alloc"),
+            retrieve_wait_ms=trace.ms(req_id, "alloc", "released"),
+            queue_ms=trace.ms(req_id, ready, "sched"),
+            sched_to_finish_ms=trace.ms(req_id, "sched", "finish"),
+            total_ms=trace.ms(req_id, "seen", "finish"),
+            ext=trace.get(req_id, "ext"),
         )
         trace.drop(req_id)
 

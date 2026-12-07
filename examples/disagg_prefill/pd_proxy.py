@@ -125,6 +125,13 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9100)
+    parser.add_argument(
+        "--trace-file",
+        type=str,
+        default="",
+        help="Append the PDTRACE latency records to this file instead "
+        "of the log",
+    )
     parser.add_argument("--prefiller-host", type=csv_strs, default=["localhost"])
     parser.add_argument("--prefiller-port", type=csv_ints, default=[8100])
     parser.add_argument("--num-prefillers", type=int, default=1)
@@ -218,6 +225,40 @@ def trace_line(**fields) -> str:
     return " ".join(parts)
 
 
+_trace_write = None
+
+
+def _open_trace_file(path: str):
+    """Open ``path`` for appended records; None when that fails."""
+    try:
+        handle = open(path, "a", encoding="utf-8", buffering=1)
+    except OSError as exc:
+        logger.warning(
+            "PDTRACE file %r cannot be opened (%s); records go to "
+            "the log",
+            path,
+            exc,
+        )
+        return None
+    handle.write(trace_line(kind="start", pid=os.getpid()) + "\n")
+    return handle.write
+
+
+def trace_emit(**fields) -> None:
+    """Write one record to the trace file, or to the log without one."""
+    global _trace_write
+    line = trace_line(**fields)
+    if _trace_write is None:
+        logger.info(line)
+        return
+    try:
+        _trace_write(line + "\n")
+    except Exception:  # noqa: BLE001 - tracing must not break the proxy
+        _trace_write = None
+        logger.warning("PDTRACE file write failed; records go to the log")
+        logger.info(line)
+
+
 async def _handle_disagg_request(request: Request, endpoint: str):
     """Common handler: prefill leg (max_tokens=1) then decode leg."""
     req_data = await request.json()
@@ -267,25 +308,21 @@ async def _handle_disagg_request(request: Request, endpoint: str):
                         request_id,
                         (now - prefill_done) * 1000,
                     )
-                    logger.info(
-                        trace_line(
-                            side="proxy",
-                            kind="first_chunk",
-                            req=request_id,
-                            prefill_leg_ms=(prefill_done - send_time) * 1000.0,
-                            decode_first_ms=(now - prefill_done) * 1000.0,
-                        )
+                    trace_emit(
+                        side="proxy",
+                        kind="first_chunk",
+                        req=request_id,
+                        prefill_leg_ms=(prefill_done - send_time) * 1000.0,
+                        decode_first_ms=(now - prefill_done) * 1000.0,
                     )
                     first_chunk = False
                 yield chunk
-            logger.info(
-                trace_line(
-                    side="proxy",
-                    kind="done",
-                    req=request_id,
-                    stream=1,
-                    total_ms=(time.monotonic() - send_time) * 1000.0,
-                )
+            trace_emit(
+                side="proxy",
+                kind="done",
+                req=request_id,
+                stream=1,
+                total_ms=(time.monotonic() - send_time) * 1000.0,
             )
 
         return StreamingResponse(
@@ -294,15 +331,13 @@ async def _handle_disagg_request(request: Request, endpoint: str):
     response = await send_request_to_decoder(
         decode_client.client, endpoint, req_data
     )
-    logger.info(
-        trace_line(
-            side="proxy",
-            kind="done",
-            req=request_id,
-            stream=0,
-            prefill_leg_ms=(prefill_done - send_time) * 1000.0,
-            total_ms=(time.monotonic() - send_time) * 1000.0,
-        )
+    trace_emit(
+        side="proxy",
+        kind="done",
+        req=request_id,
+        stream=0,
+        prefill_leg_ms=(prefill_done - send_time) * 1000.0,
+        total_ms=(time.monotonic() - send_time) * 1000.0,
     )
     return JSONResponse(content=response.json())
 
@@ -336,6 +371,8 @@ async def handle_models():
 
 if __name__ == "__main__":
     global_args = parse_args()
+    if global_args.trace_file:
+        _trace_write = _open_trace_file(global_args.trace_file)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

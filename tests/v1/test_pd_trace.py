@@ -205,3 +205,55 @@ class TestSummaryScript:
         assert module.main([str(log)]) == 0
         out = capsys.readouterr().out
         assert "ttft_ms" in out and "20.000" in out
+
+
+class TestRecordSink:
+    def test_records_go_to_a_file_when_a_path_is_given(self, tmp_path):
+        path = tmp_path / "p.trace"
+        logged = []
+        tracer = RequestTracer(True, str(path), logged.append)
+        tracer.emit(side="P", kind="pd_send", ms=1.5)
+        assert logged == []
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines[0].startswith("PDTRACE kind=start pid=")
+        assert lines[1] == "PDTRACE side=P kind=pd_send ms=1.500"
+
+    def test_records_go_to_the_log_without_a_path(self):
+        logged = []
+        tracer = RequestTracer(True, "", logged.append)
+        tracer.emit(side="D", kind="request")
+        assert logged == ["PDTRACE side=D kind=request"]
+
+    def test_unopenable_file_falls_back_to_the_log(self, tmp_path):
+        logged, warned = [], []
+        tracer = RequestTracer(
+            True,
+            str(tmp_path / "missing-dir" / "x.trace"),
+            logged.append,
+            warned.append,
+        )
+        tracer.emit(side="D", kind="request")
+        assert logged == ["PDTRACE side=D kind=request"]
+        assert len(warned) == 1 and "cannot be opened" in warned[0]
+
+    def test_disabled_tracer_writes_nothing_and_opens_no_file(self, tmp_path):
+        path = tmp_path / "p.trace"
+        logged = []
+        tracer = RequestTracer(False, str(path), logged.append)
+        tracer.emit(side="P", kind="pd_send")
+        assert logged == [] and not path.exists()
+
+    def test_a_failing_file_falls_back_to_the_log(self, tmp_path):
+        logged = []
+        tracer = RequestTracer(True, str(tmp_path / "p.trace"), logged.append)
+
+        def broken(line: str) -> None:
+            raise OSError("disk full")
+
+        tracer._sink = broken
+        tracer.emit(side="P", kind="pd_send")
+        tracer.emit(side="P", kind="pd_load")
+        assert logged == [
+            "PDTRACE side=P kind=pd_send",
+            "PDTRACE side=P kind=pd_load",
+        ]

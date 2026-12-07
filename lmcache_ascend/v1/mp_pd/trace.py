@@ -3,8 +3,15 @@
 
 Enable it with ``pd_trace`` in ``kv_connector_extra_config``. When it is
 off every method below is a no-op, so tracing changes no behavior. When it
-is on, each process writes ``PDTRACE`` records to its log, one per request
-for the request's own timeline and one per step for work a step did::
+is on, each process writes ``PDTRACE`` records, one per request for the
+request's own timeline and one per step for work a step did.
+
+The records go to the engine log, or to the file named by
+``pd_trace_file`` (append mode, one line per record, flushed as written),
+so that an INFO-level engine log stays clean. Every process of an engine
+appends to that file and marks its start with a ``kind=start`` record. The
+file is not truncated, so remove it before a run whose records should
+stand alone. A record looks like::
 
     PDTRACE side=D role=sched kind=request req=chatcmpl-abc lookup_ms=1.2 ...
     PDTRACE side=P role=worker rank=0 kind=pd_send req=chatcmpl-abc ...
@@ -40,22 +47,61 @@ Records and where their times are measured:
 """
 
 # Standard
+import os
 import time
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 TRACE_PREFIX = "PDTRACE"
 
 
 class RequestTracer:
-    """Timestamps and values kept for each request in one process."""
+    """Timestamps and values kept for each request in one process.
 
-    __slots__ = ("enabled", "_marks", "_values")
+    The tracer is also the process's record writer: :meth:`emit` writes
+    one ``PDTRACE`` record to ``path`` when one is given (opened in
+    append mode, so every process of an engine can share one file), and
+    to the engine log through ``log`` otherwise.
+    """
 
-    def __init__(self, enabled: bool) -> None:
+    __slots__ = ("enabled", "_marks", "_values", "_sink", "_fallback")
+
+    def __init__(
+        self,
+        enabled: bool,
+        path: str = "",
+        log: Optional[Callable[[str], None]] = None,
+        warn: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.enabled = enabled
         # request_id -> mark name -> perf_counter reading
         self._marks: dict[str, dict[str, float]] = {}
         self._values: dict[str, dict[str, Any]] = {}
+        self._fallback = _log_sink(log)
+        self._sink = self._fallback
+        if enabled and path:
+            try:
+                self._sink = _file_sink(path)
+            except OSError as exc:
+                _log_sink(warn)(
+                    f"PDTRACE file {path!r} cannot be opened ({exc}); "
+                    "records go to the engine log"
+                )
+
+    def emit(self, **fields: Any) -> None:
+        """Write one record; a no-op while tracing is disabled.
+
+        A record that cannot be written to the file is sent to the
+        engine log instead, and so is every later record of the process:
+        tracing must never break the engine.
+        """
+        if not self.enabled:
+            return
+        line = trace_line(**fields)
+        try:
+            self._sink(line)
+        except Exception:  # noqa: BLE001 - fall back to the log
+            self._sink = self._fallback
+            self._fallback(line)
 
     def mark(self, request_id: str, name: str) -> None:
         """Record the time of ``name``; the first record of a name wins."""
@@ -126,6 +172,31 @@ class RequestTracer:
         """Forget a request (its record has been emitted or it ended)."""
         self._marks.pop(request_id, None)
         self._values.pop(request_id, None)
+
+
+def _log_sink(log: Optional[Callable[[str], None]]) -> Callable[[str], None]:
+    """A sink handing each record to ``log`` (a no-op without one)."""
+    if log is None:
+        return lambda line: None
+    return log
+
+
+def _file_sink(path: str) -> Callable[[str], None]:
+    """A sink appending line-buffered records to ``path``.
+
+    Raises OSError when the file cannot be opened. The ``kind=start``
+    record tells runs (and processes) apart in a file that is only
+    appended to.
+    """
+    handle = open(path, "a", encoding="utf-8", buffering=1)
+    handle.write(
+        trace_line(kind="start", pid=os.getpid(), time=time.time()) + "\n"
+    )
+
+    def write(line: str) -> None:
+        handle.write(line + "\n")
+
+    return write
 
 
 def _format_value(value: Any) -> str:
