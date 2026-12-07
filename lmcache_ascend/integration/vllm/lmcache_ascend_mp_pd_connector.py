@@ -857,28 +857,43 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 self._pd_load_issued_at.pop(req_id, None)
         if raw_recving:
             # vLLM processes this output right after this call
-            # (_update_from_kv_xfer_finished) and asserts every
-            # finished_recving request is WAITING_FOR_REMOTE_KVS or
-            # already FINISHED. A late PD landing can fire a request's
-            # FIRST recving after the request was already scheduled
-            # (pending-wait timeout -> self-recompute start -> the
-            # tail chunk arrives); upstream's release recving only
-            # ever targets never-scheduled requests, so filtering by
-            # our scheduling knowledge keeps every legitimate signal
-            # and drops the engine-killing ones.
-            keep = {
-                req_id
-                for req_id in raw_recving
-                if req_id not in self._pd_scheduled_reqs
-            }
+            # (_update_from_kv_xfer_finished) and asserts that every
+            # finished_recving request is still in its request table
+            # and is WAITING_FOR_REMOTE_KVS or already finished; any
+            # other signal kills the engine. A signal can be late in
+            # two ways. The request may have started computing (a
+            # pending wait timed out into a self-recompute and the tail
+            # chunk arrived afterwards). Or vLLM may already have
+            # dropped it: it finished or was aborted while its transfer
+            # or its L1 retrieve was still in flight, and the worker
+            # reports the completion afterwards. A request vLLM still
+            # holds has an upstream request tracker; request_finished
+            # removes the tracker, so a signal for a request without
+            # one has no receiver left.
+            trackers = getattr(self, "request_trackers", None)
+            keep, computing, gone = set(), [], []
+            for req_id in raw_recving:
+                if req_id in self._pd_scheduled_reqs:
+                    computing.append(req_id)
+                elif trackers is not None and req_id not in trackers:
+                    gone.append(req_id)
+                else:
+                    keep.add(req_id)
             if len(keep) != len(raw_recving):
-                dropped = sorted(set(raw_recving) - keep)
-                logger.info(
-                    "MP+PD: dropped late finished_recving for %d "
-                    "already-scheduled request(s): %s",
-                    len(dropped),
-                    dropped[:4],
-                )
+                if computing:
+                    logger.info(
+                        "MP+PD: dropped finished_recving for %d request(s) "
+                        "already computing: %s",
+                        len(computing),
+                        sorted(computing)[:4],
+                    )
+                if gone:
+                    logger.info(
+                        "MP+PD: dropped finished_recving for %d request(s) "
+                        "vLLM no longer holds: %s",
+                        len(gone),
+                        sorted(gone)[:4],
+                    )
                 connector_output.finished_recving = keep
         meta = getattr(connector_output, "kv_connector_worker_meta", None)
         if not isinstance(meta, MPPDWorkerMetadata):
