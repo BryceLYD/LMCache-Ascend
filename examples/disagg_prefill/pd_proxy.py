@@ -13,7 +13,10 @@ store-through, so the prefill instance's HTTP response is itself the
 2. Decode leg: the original request forwarded verbatim (streaming or
    not).
 
-No ``kv_transfer_params`` injection, no request-ID correlation, and no
+With ``--concurrent`` both legs are sent at once and the decode request
+carries ``kv_transfer_params.pd_expected`` for the MP+PD connector (see
+``_handle_disagg_request``). Without that flag there is no
+``kv_transfer_params`` injection. No request-ID correlation and no
 engine-side telemetry env vars are involved. Run it in its own venv
 (``pip install fastapi uvicorn httpx``)::
 
@@ -26,6 +29,7 @@ engine-side telemetry env vars are involved. Run it in its own venv
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import argparse
+import asyncio
 import itertools
 import logging
 import os
@@ -131,6 +135,16 @@ def parse_args():
         default="",
         help="Append the PDTRACE latency records to this file instead "
         "of the log",
+    )
+    parser.add_argument(
+        "--concurrent",
+        action="store_true",
+        help=(
+            "Send the prefill and decode legs at once instead of waiting "
+            "for the prefill response. The decode request is marked so "
+            "that the MP+PD connector waits for the KV transfer itself; "
+            "the prefill leg's result is only logged."
+        ),
     )
     parser.add_argument("--prefiller-host", type=csv_strs, default=["localhost"])
     parser.add_argument("--prefiller-port", type=csv_ints, default=[8100])
@@ -259,8 +273,28 @@ def trace_emit(**fields) -> None:
         logger.info(line)
 
 
+async def _prefill_leg_logged(
+    client, endpoint: str, prefill_req: dict, request_id: str
+):
+    """Run the prefill leg and log a failure instead of raising."""
+    try:
+        # Output is discarded. With the store-through connector the
+        # response returning means the KV transfer has completed.
+        await send_prefill_leg(client, endpoint, prefill_req, request_id)
+    except Exception:
+        logger.exception(
+            "Prefill leg failed for %s; decoder will recompute", request_id
+        )
+
+
 async def _handle_disagg_request(request: Request, endpoint: str):
-    """Common handler: prefill leg (max_tokens=1) then decode leg."""
+    """Common handler: prefill leg (max_tokens=1) and decode leg.
+
+    By default the decode leg is sent once the prefill leg has answered.
+    With ``--concurrent`` both legs are sent at once: the decode request
+    carries ``kv_transfer_params.pd_expected``, which tells the MP+PD
+    connector to reserve the request and wait for the KV transfer itself.
+    """
     req_data = await request.json()
 
     request_id = uuid.uuid4().hex[:16]
@@ -276,47 +310,67 @@ async def _handle_disagg_request(request: Request, endpoint: str):
     prefill_req.pop("stream_options", None)
 
     send_time = time.monotonic()
-    try:
-        # Output is discarded; with the store-through connector the
-        # response returning means the KV transfer already completed.
-        await send_prefill_leg(
+    decode_req = req_data
+    prefill_task = None
+    if global_args.concurrent:
+        decode_req = dict(req_data)
+        params = decode_req.get("kv_transfer_params")
+        decode_req["kv_transfer_params"] = {
+            **(params if isinstance(params, dict) else {}),
+            "pd_expected": True,
+        }
+        prefill_task = asyncio.create_task(
+            _prefill_leg_logged(
+                prefill_client.client, endpoint, prefill_req, request_id
+            )
+        )
+    else:
+        await _prefill_leg_logged(
             prefill_client.client, endpoint, prefill_req, request_id
         )
-    except Exception:
-        logger.exception(
-            "Prefill leg failed for %s; decoder will recompute", request_id
+        logger.info(
+            "Request %s: prefill leg took %.4fs",
+            request_id,
+            time.monotonic() - send_time,
         )
+    # With a concurrent proxy this is when both legs were sent, not when
+    # the prefill leg answered.
     prefill_done = time.monotonic()
-    logger.info(
-        "Request %s: prefill leg took %.4fs",
-        request_id,
-        prefill_done - send_time,
-    )
 
     if req_data.get("stream", False):
 
         async def generate_stream():
             first_chunk = True
             async for chunk in stream_service_response(
-                decode_client.client, endpoint, req_data
+                decode_client.client, endpoint, decode_req
             ):
                 if first_chunk:
                     now = time.monotonic()
-                    logger.info(
-                        "Request %s: decode first chunk +%.2fms after"
-                        " prefill leg",
-                        request_id,
-                        (now - prefill_done) * 1000,
-                    )
+                    if prefill_task is None:
+                        logger.info(
+                            "Request %s: decode first chunk +%.2fms after"
+                            " prefill leg",
+                            request_id,
+                            (now - prefill_done) * 1000,
+                        )
                     trace_emit(
                         side="proxy",
                         kind="first_chunk",
                         req=request_id,
-                        prefill_leg_ms=(prefill_done - send_time) * 1000.0,
-                        decode_first_ms=(now - prefill_done) * 1000.0,
+                        prefill_leg_ms=(
+                            None
+                            if prefill_task
+                            else (prefill_done - send_time) * 1000.0
+                        ),
+                        decode_first_ms=(
+                            now - (send_time if prefill_task else prefill_done)
+                        )
+                        * 1000.0,
                     )
                     first_chunk = False
                 yield chunk
+            if prefill_task is not None:
+                await prefill_task
             trace_emit(
                 side="proxy",
                 kind="done",
@@ -329,14 +383,20 @@ async def _handle_disagg_request(request: Request, endpoint: str):
             generate_stream(), media_type="application/json"
         )
     response = await send_request_to_decoder(
-        decode_client.client, endpoint, req_data
+        decode_client.client, endpoint, decode_req
     )
+    if prefill_task is not None:
+        await prefill_task
     trace_emit(
         side="proxy",
         kind="done",
         req=request_id,
         stream=0,
-        prefill_leg_ms=(prefill_done - send_time) * 1000.0,
+        prefill_leg_ms=(
+            None
+            if prefill_task
+            else (prefill_done - send_time) * 1000.0
+        ),
         total_ms=(time.monotonic() - send_time) * 1000.0,
     )
     return JSONResponse(content=response.json())

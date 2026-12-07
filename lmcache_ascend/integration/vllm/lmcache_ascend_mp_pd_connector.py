@@ -75,6 +75,11 @@ from lmcache_ascend.integration.vllm.pd_engine import (
     build_pd_chunk_db,
 )
 from lmcache_ascend.v1.mp_pd import RequestLedger
+from lmcache_ascend.v1.mp_pd.expected_wait import (
+    READY,
+    WAITING,
+    ExpectedWaiter,
+)
 from lmcache_ascend.v1.mp_pd.trace import RequestTracer
 import lmcache_ascend  # noqa: F401
 
@@ -216,6 +221,30 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self._trace_steps_done = 0
         # Decoder requests whose record was written (one per request).
         self._trace_emitted: set = set()
+        # Concurrent proxy (``--concurrent``): a decode request can reach
+        # the decoder before its PD transfer. The request then reserves
+        # its blocks at once, so the L1 retrieve overlaps the producer's
+        # prefill, and waits for the announced transfer. The wait ends
+        # when the chunks arrive, and fails closed to a local recompute
+        # after ``pd_expected_timeout`` seconds without a first chunk or
+        # ``pd_expected_stall_timeout`` seconds without progress. A
+        # ``pd_expected_timeout`` of 0 disables the wait: a request is
+        # then decided on what has arrived, as with the sequential proxy.
+        self._pd_wait = ExpectedWaiter(
+            float(extra.get("pd_expected_timeout", 30.0)),
+            float(extra.get("pd_expected_stall_timeout", 10.0)),
+        )
+        # Scheduler side: requests whose wait the workers were told
+        # about, and waits that ran out and owe the worker a recompute
+        # order.
+        self._pd_wait_announced: set = set()
+        self._pd_wait_failed: dict = {}
+        # Worker side: announced requests, whether their L1 retrieve is
+        # pending or done, and the PD loads that completed on this rank.
+        self._pd_wait_local: set = set()
+        self._pd_wait_l1_pending: set = set()
+        self._pd_wait_l1_done: set = set()
+        self._pd_wait_pd_done: set = set()
         # Shared null (sentinel) block id, captured from vLLM's
         # block pool at the first allocation that shows one.
         # The hybrid load fails closed when the restore-point
@@ -526,6 +555,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         self._pd_arrived_pending.extend(newly_arrived)
         self._pd_removed_pending.extend(engine.drain_removed_keys())
         metadata = self._get_connector_metadata()
+        self._pd_wait_local.update(
+            getattr(metadata, "pd_wait_requests", None) or ()
+        )
         for req_meta in getattr(metadata, "requests", None) or []:
             req_id = req_meta.request_id
             if req_id in self._pd_complete_logged:
@@ -559,11 +591,23 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             for req_meta in getattr(metadata, "requests", None) or []
             if getattr(req_meta, "direction", None) == "RETRIEVE"
         }
+        # An announced request's L1 retrieve: its release waits for the
+        # PD load as well (see get_finished).
+        self._pd_wait_l1_pending.update(
+            l1_retrieve_reqs & self._pd_wait_local
+        )
         for instr in getattr(metadata, "pd_load_instructions", None) or []:
             if instr.recompute:
-                # A liveness order: the load was never acknowledged,
-                # so hand the request's blocks back as failed.
-                self._pd_failed_blocks.update(instr.block_ids)
+                # The load must not be used, so the request's blocks go
+                # back as failed. An order with a token range fails only
+                # the blocks covering that range; the liveness orders
+                # carry none and fail the whole request.
+                if instr.end > instr.start:
+                    self._pd_failed_blocks.update(
+                        self._pd_failed_range(instr, instr.start, instr.end)
+                    )
+                else:
+                    self._pd_failed_blocks.update(instr.block_ids)
                 self._pd_note_load_done(
                     instr.request_id,
                     suppress_recving=(
@@ -653,6 +697,11 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         knowledge; this method only suppresses what the worker can
         observe.
         """
+        if request_id in self._pd_wait_local:
+            # An announced transfer: the request is released once its L1
+            # retrieve has completed as well (see get_finished).
+            self._pd_wait_pd_done.add(request_id)
+            return
         if request_id in self._pd_recv_reported:
             return
         self._pd_recv_reported.add(request_id)
@@ -677,10 +726,12 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                         ms=self._trace.ms(req_id, "ret_submit", "ret_done"),
                     )
                     self._trace.drop(req_id)
+        recving = set(recving or set())
+        recving |= self._pd_release_announced(recving)
         if self._pd_load_done:
             done = self._pd_load_done
             self._pd_load_done = set()
-            recving = set(recving or set()) | done
+            recving |= done
         # The once-per-request recving guard lives on the WORKER (where
         # the loads run), but request_finished only cleans the scheduler
         # half -- a different process. Retire the guard with the engine's
@@ -688,8 +739,57 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         # load again instead of hanging in WAITING_FOR_REMOTE_KVS.
         if finished_req_ids:
             self._pd_recv_reported -= set(finished_req_ids)
+            for req_id in finished_req_ids:
+                self._pd_forget_announced(req_id)
         self._pd_drain_consumer_store_tracking(finished_req_ids)
         return sending, recving
+
+    @staticmethod
+    def _pd_failed_range(instr, start: int, end: int) -> set:
+        """Block ids covering the token range [start, end) of an order."""
+        failed = set()
+        for pos in range(start, end):
+            idx = pos // instr.block_size
+            if 0 <= idx < len(instr.block_ids):
+                failed.add(instr.block_ids[idx])
+        return failed
+
+    def _pd_release_announced(self, recving: set) -> set:
+        """Hold or release the requests whose PD transfer was announced.
+
+        Called by get_finished with the recving set of the upstream
+        connector. An announced request must not be released by its L1
+        retrieve alone: the blocks of the announced range stay empty until
+        the PD load lands, and vLLM would compute on them. The upstream
+        signal is read as "L1 retrieve done" and taken out of the set.
+        The request is released by this rank, at most once, once its PD
+        load has completed too. A request without an L1 retrieve needs
+        only the PD load.
+        """
+        if not self._pd_wait_local:
+            return set()
+        self._pd_wait_l1_done.update(recving & self._pd_wait_local)
+        recving.difference_update(self._pd_wait_local)
+        released = set()
+        for req_id in list(self._pd_wait_pd_done):
+            if req_id in self._pd_recv_reported:
+                continue
+            if (
+                req_id in self._pd_wait_l1_pending
+                and req_id not in self._pd_wait_l1_done
+            ):
+                continue
+            self._pd_recv_reported.add(req_id)
+            released.add(req_id)
+            self._pd_forget_announced(req_id)
+        return released
+
+    def _pd_forget_announced(self, request_id: str) -> None:
+        """Drop an announced request's worker-side state."""
+        self._pd_wait_local.discard(request_id)
+        self._pd_wait_l1_pending.discard(request_id)
+        self._pd_wait_l1_done.discard(request_id)
+        self._pd_wait_pd_done.discard(request_id)
 
     def _pd_drain_consumer_store_tracking(
         self, finished_req_ids: set[str]
@@ -833,13 +933,27 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             if instructions:
                 metadata.pd_send_instructions = instructions
         else:
+            self._pd_advance_expected_waits()
             load_instructions = self._pd_build_load_instructions()
             stale = self._pd_stale_load_orders()
             if stale:
                 load_instructions = list(load_instructions) + stale
+            failed = self._pd_expected_fail_orders()
+            if failed:
+                load_instructions = list(load_instructions) + failed
             if load_instructions:
                 metadata.pd_load_instructions = load_instructions
             self._pd_inject_store_through(metadata, scheduler_output)
+            announced = [
+                req_id
+                for req_id in self._pd_wait.request_ids()
+                if req_id not in self._pd_wait_announced
+            ]
+            if announced:
+                # Tell the workers which requests wait for a transfer,
+                # so none of them releases one on its L1 retrieve alone.
+                metadata.pd_wait_requests = announced
+                self._pd_wait_announced.update(announced)
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -971,6 +1085,36 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         trackers = getattr(self, "request_trackers", None) or {}
         tracker = trackers.get(request.request_id)
         l1_tokens = tracker.num_lmcache_hit_tokens if tracker else 0
+        expected_end = self._pd_expected_end(
+            request, num_computed_tokens, l1_tokens
+        )
+        if expected_end is not None:
+            # Concurrent proxy: the request's PD transfer was announced
+            # but has not arrived. Report the announced range as external
+            # so that vLLM reserves its blocks now and the L1 retrieve
+            # starts at once, in parallel with the producer's prefill.
+            # The request then waits for the transfer itself
+            # (_pd_advance_expected_waits).
+            base = (
+                max(l1_tokens, num_computed_tokens)
+                // self._pd_chunk_size
+                * self._pd_chunk_size
+            )
+            self._ledger_for(request.request_id).update_coverage(
+                num_computed_tokens, l1_tokens, base
+            )
+            self._pd_wait.register(
+                request.request_id, time.monotonic(), expected_end, base
+            )
+            logger.debug(
+                "MP+PD: req %s waits for its announced PD transfer "
+                "(L1=%d, APC=%d, transfer must reach %d)",
+                request.request_id,
+                l1_tokens,
+                num_computed_tokens,
+                expected_end,
+            )
+            return expected_end - num_computed_tokens, True
         pd_tokens = self._pd_union_prefix(
             request, l1_tokens, num_computed_tokens
         )
@@ -1009,6 +1153,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 self._trace_emit_producer(request.request_id)
             self._trace.drop(request.request_id)
         self._trace_emitted.discard(request.request_id)
+        self._pd_wait.pop(request.request_id)
+        self._pd_wait_announced.discard(request.request_id)
+        self._pd_wait_failed.pop(request.request_id, None)
         self._ledgers.pop(request.request_id, None)
         self._pd_specs.pop(request.request_id, None)
         self._pd_load_issued.discard(request.request_id)
@@ -1390,11 +1537,22 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         the keys the producer transferred, so the decode leg works
         identically behind any router or proxy.
         """
+        return self._pd_reached(
+            request.all_token_ids, max(l1_tokens, apc_tokens)
+        )
+
+    def _pd_reached(self, token_ids: list, base_tokens: int) -> int:
+        """Union end of the arrived chunks, counted from ``base_tokens``.
+
+        The walk starts at the chunk that contains ``base_tokens`` and
+        counts consecutive arrived chunks. It answers ``0`` when the
+        chunk at that point has not arrived: nothing can be taken from
+        the receive buffer across a gap below it.
+        """
         if self._pd_key_db is None:
             return 0
-        token_ids = request.all_token_ids
         chunk = self._pd_chunk_size
-        base = max(l1_tokens, apc_tokens) // chunk * chunk
+        base = base_tokens // chunk * chunk
         reached = 0
         for start, end, key in self._pd_key_db.process_tokens(
             tokens=token_ids
@@ -1406,6 +1564,121 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 break
             reached = end
         return reached
+
+    def _pd_expected_end(
+        self, request: "Request", apc_tokens: int, l1_tokens: int
+    ) -> Optional[int]:
+        """Token end of an announced PD transfer a request must wait for.
+
+        None when the request does not wait: the proxy announced no
+        transfer, the wait is disabled, PD is not configured on the
+        decoder, or the decoder's own cover already reaches the announced
+        end. Otherwise the transfer must reach the announced end without
+        the last prompt token, which vLLM always computes.
+        """
+        if self._pd_key_db is None or self._pd_wait.start_timeout <= 0:
+            return None
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict) or not params.get("pd_expected"):
+            return None
+        prompt = len(request.all_token_ids)
+        if self._pd_save_unfull_chunk:
+            announced = prompt
+        else:
+            announced = prompt // self._pd_chunk_size * self._pd_chunk_size
+        load_end = min(announced, prompt - 1)
+        if load_end <= max(apc_tokens, l1_tokens):
+            return None
+        return load_end
+
+    def _pd_advance_expected_waits(self) -> None:
+        """Track the announced transfers (scheduler, once per step).
+
+        vLLM queries a request once, before allocating it, so a request
+        that already waits cannot learn of later arrivals through the
+        lookup. Walk the arrived chunks here instead. Once they reach
+        the announced end the request's load order is built as usual; a
+        wait that runs out leaves the request a recompute order for the
+        range that did not arrive.
+        """
+        if not self._pd_wait.request_ids():
+            return
+        trackers = getattr(self, "request_trackers", None) or {}
+        now = time.monotonic()
+        for req_id in self._pd_wait.request_ids():
+            tracker = trackers.get(req_id)
+            wait = self._pd_wait.get(req_id)
+            if tracker is None or wait is None:
+                self._pd_wait.pop(req_id)
+                continue
+            reached = self._pd_reached(tracker.get_token_ids(), wait.base)
+            state = self._pd_wait.observe(req_id, reached, now)
+            if state == WAITING:
+                continue
+            self._pd_wait.pop(req_id)
+            ledger = self._ledgers.get(req_id)
+            if ledger is None:
+                continue
+            waited_ms = (now - wait.started) * 1000.0
+            if state == READY:
+                # Let _pd_build_load_instructions land the arrived range.
+                ledger.update_coverage(
+                    ledger.apc_tokens,
+                    ledger.l1_tokens,
+                    min(reached, wait.load_end),
+                )
+                logger.info(
+                    "MP+PD: req %s: announced PD transfer arrived "
+                    "after %.0f ms (%d tokens over PD)",
+                    req_id,
+                    waited_ms,
+                    wait.load_end - wait.base,
+                )
+            else:
+                # Nothing of the announced range is used.
+                self._pd_wait_failed[req_id] = wait
+                logger.warning(
+                    "MP+PD: req %s: announced PD transfer incomplete "
+                    "(%d of %d tokens) after %.1fs; recomputing the "
+                    "rest locally",
+                    req_id,
+                    reached,
+                    wait.load_end,
+                    waited_ms / 1000.0,
+                )
+
+    def _pd_expected_fail_orders(self) -> list:
+        """Recompute orders for announced transfers that did not arrive."""
+        if not self._pd_wait_failed:
+            return []
+        trackers = getattr(self, "request_trackers", None) or {}
+        block_size = self._vllm_config.cache_config.block_size
+        orders: list = []
+        for req_id, wait in list(self._pd_wait_failed.items()):
+            tracker = trackers.get(req_id)
+            if tracker is None:
+                self._pd_wait_failed.pop(req_id, None)
+                continue
+            block_ids, group_block_ids = self._group_block_ids(
+                tracker.allocated_block_ids
+            )
+            if block_ids is None:
+                continue
+            self._pd_wait_failed.pop(req_id, None)
+            orders.append(
+                PDLoadInstruction(
+                    request_id=req_id,
+                    token_ids=tracker.get_token_ids(),
+                    block_ids=block_ids,
+                    group_block_ids=group_block_ids,
+                    block_size=block_size,
+                    start=wait.base // block_size * block_size,
+                    end=wait.load_end,
+                    null_block_id=self._pd_null_block_id,
+                    recompute=True,
+                )
+            )
+        return orders
 
     def _pd_inject_store_through(self, metadata, scheduler_output) -> None:
         """Persist the PD-landed prefix into the decoder's L1 (Step 6).
@@ -1570,6 +1843,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         instructions: list = []
         for req_id, ledger in self._ledgers.items():
             if req_id in self._pd_load_issued:
+                continue
+            if req_id in self._pd_wait:
+                # Still waiting for its announced transfer.
                 continue
             segments = ledger.pd_receive_segments()
             if not segments:
