@@ -214,6 +214,8 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         )
         self._trace_step_seq = 0
         self._trace_steps_done = 0
+        # Decoder requests whose record was written (one per request).
+        self._trace_emitted: set = set()
         # Shared null (sentinel) block id, captured from vLLM's
         # block pool at the first allocation that shows one.
         # The hybrid load fails closed when the restore-point
@@ -817,7 +819,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
         ).items():
             if num > 0:
                 self._pd_scheduled_reqs.add(req_id)
-                if self._trace.set_once(req_id, "sched_step", step):
+                if req_id not in self._trace_emitted and (
+                    self._trace.set_once(req_id, "sched_step", step)
+                ):
                     self._trace.mark(req_id, "sched")
         kv_role = getattr(
             getattr(self._vllm_config, "kv_transfer_config", None),
@@ -989,6 +993,7 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             if self._pd_kv_role == "kv_producer":
                 self._trace_emit_producer(request.request_id)
             self._trace.drop(request.request_id)
+        self._trace_emitted.discard(request.request_id)
         self._ledgers.pop(request.request_id, None)
         self._pd_specs.pop(request.request_id, None)
         self._pd_load_issued.discard(request.request_id)
@@ -1065,6 +1070,9 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
                 continue
             self._trace.mark(req_id, "step1")
             self._trace_emit_decoder(req_id)
+            # Without this the next decode step would arm the request
+            # again and write its record once more.
+            self._trace_emitted.add(req_id)
 
     def _trace_emit_decoder(self, req_id: str) -> None:
         """Emit the decoder's request record (its first token is out)."""
