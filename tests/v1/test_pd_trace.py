@@ -157,6 +157,24 @@ class TestSummarize:
         )
         assert rows == []
 
+    def test_wait_records_summarize_only_their_two_times(self):
+        base = {"side": "D", "role": "sched", "kind": "exp_wait"}
+        records = [
+            dict(base, req="a", phase="begin", need=384),
+            dict(base, req="a", phase="arrived", wait_ms=312.0,
+                 first_ms=280.0, pd=384, need=384),
+            dict(base, req="b", phase="timeout", wait_ms=30000.0,
+                 first_ms=None, pd=0, need=384),
+        ]
+        rows = summarize(records)
+        assert [(row[0], row[1]) for row in rows] == [
+            (("D", "sched", "exp_wait"), "first_ms"),
+            (("D", "sched", "exp_wait"), "wait_ms"),
+        ]
+        # Only the arrived wait has a first-chunk time.
+        assert rows[0][2]["count"] == 1
+        assert rows[1][2]["count"] == 2
+
     def test_by_rank_keeps_ranks_apart(self):
         records = [
             {"side": "P", "role": "worker", "rank": 0, "kind": "pd_send",

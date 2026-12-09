@@ -10,12 +10,16 @@ not.
 Run:  pytest tests/v1/test_pd_expected_wait.py -v
 """
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache_ascend.v1.mp_pd.expected_wait import (
     FAILED,
     READY,
     WAITING,
     ExpectedWaiter,
+    wait_record,
 )
 
 # A request whose own cover ends at 6400 tokens and whose transfer must
@@ -48,6 +52,12 @@ class TestWaiting:
 
     def test_arrival_at_the_announced_end_is_ready(self):
         assert waiter().observe("r", LOAD_END, 100.5) == READY
+
+    def test_the_first_arrival_time_is_kept(self):
+        w = waiter()
+        w.observe("r", 6656, 100.5)
+        w.observe("r", LOAD_END, 101.5)
+        assert w.get("r").first_arrival == 100.5
 
     def test_arrival_beyond_the_announced_end_is_ready(self):
         # The producer may ship the last prompt token's chunk whole.
@@ -92,3 +102,50 @@ class TestRegistry:
 
     def test_an_unknown_request_is_not_held(self):
         assert waiter().observe("other", 0, 100.5) == FAILED
+
+
+class TestWaitRecord:
+    """The trace record written when a wait ends (``kind=exp_wait``)."""
+
+    def test_arrived_transfer(self):
+        w = waiter()
+        assert w.observe("r", 6656, 100.5) == WAITING
+        # The producer may ship the last prompt token's chunk whole.
+        assert w.observe("r", 6790, 100.8) == READY
+        assert wait_record(w.get("r"), READY, 100.8) == {
+            "phase": "arrived",
+            "wait_ms": pytest.approx(800.0),
+            "first_ms": pytest.approx(500.0),
+            "pd": LOAD_END - BASE,
+            "need": LOAD_END - BASE,
+        }
+
+    def test_timeout_before_anything_arrived(self):
+        w = ExpectedWaiter(start_timeout=30.0, stall_timeout=10.0)
+        w.register("r", 100.0, LOAD_END, BASE)
+        assert w.observe("r", 0, 130.0) == FAILED
+        assert wait_record(w.get("r"), FAILED, 130.0) == {
+            "phase": "timeout",
+            "wait_ms": pytest.approx(30000.0),
+            "first_ms": None,
+            "pd": 0,
+            "need": LOAD_END - BASE,
+        }
+
+    def test_timeout_after_a_partial_arrival(self):
+        w = ExpectedWaiter(start_timeout=30.0, stall_timeout=10.0)
+        w.register("r", 100.0, LOAD_END, BASE)
+        assert w.observe("r", 6656, 100.5) == WAITING
+        assert w.observe("r", 6656, 110.5) == FAILED
+        record = wait_record(w.get("r"), FAILED, 110.5)
+        assert record["phase"] == "timeout"
+        assert record["wait_ms"] == pytest.approx(10500.0)
+        assert record["first_ms"] == pytest.approx(500.0)
+        assert record["pd"] == 6656 - BASE
+
+    def test_chunks_below_the_base_are_not_counted(self):
+        w = waiter()
+        assert w.observe("r", BASE - 128, 130.0) == FAILED
+        record = wait_record(w.get("r"), FAILED, 130.0)
+        assert record["pd"] == 0
+        assert record["first_ms"] is None

@@ -79,6 +79,7 @@ from lmcache_ascend.v1.mp_pd.expected_wait import (
     READY,
     WAITING,
     ExpectedWaiter,
+    wait_record,
 )
 from lmcache_ascend.v1.mp_pd.trace import RequestTracer
 import lmcache_ascend  # noqa: F401
@@ -1103,9 +1104,20 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             self._ledger_for(request.request_id).update_coverage(
                 num_computed_tokens, l1_tokens, base
             )
-            self._pd_wait.register(
-                request.request_id, time.monotonic(), expected_end, base
-            )
+            req_id = request.request_id
+            began = req_id not in self._pd_wait
+            self._pd_wait.register(req_id, time.monotonic(), expected_end, base)
+            if began:
+                # One record per wait: a later lookup of the same
+                # request keeps the first start and writes nothing.
+                self._trace.emit(
+                    side="D",
+                    role="sched",
+                    kind="exp_wait",
+                    req=req_id,
+                    phase="begin",
+                    need=expected_end - base,
+                )
             logger.debug(
                 "MP+PD: req %s waits for its announced PD transfer "
                 "(L1=%d, APC=%d, transfer must reach %d)",
@@ -1616,6 +1628,13 @@ class LMCacheAscendMPPDConnectorV1Dynamic(LMCacheMPConnector):
             if state == WAITING:
                 continue
             self._pd_wait.pop(req_id)
+            self._trace.emit(
+                side="D",
+                role="sched",
+                kind="exp_wait",
+                req=req_id,
+                **wait_record(wait, state, now),
+            )
             ledger = self._ledgers.get(req_id)
             if ledger is None:
                 continue

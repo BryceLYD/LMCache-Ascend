@@ -17,7 +17,10 @@ With ``--concurrent`` both legs are sent at once and the decode request
 carries ``kv_transfer_params.pd_expected`` for the MP+PD connector (see
 ``_handle_disagg_request``). Without that flag there is no
 ``kv_transfer_params`` injection. No request-ID correlation and no
-engine-side telemetry env vars are involved. Run it in its own venv
+engine-side telemetry env vars are involved. The trace records of a
+concurrent proxy differ in two places: ``decode_first_ms`` counts from
+the moment both legs were sent, and the prefill leg's duration is on
+the ``done`` record. Run it in its own venv
 (``pip install fastapi uvicorn httpx``)::
 
     python pd_proxy.py --host 0.0.0.0 --port 9100 \\
@@ -254,7 +257,14 @@ def _open_trace_file(path: str):
             exc,
         )
         return None
-    handle.write(trace_line(kind="start", pid=os.getpid()) + "\n")
+    handle.write(
+        trace_line(
+            kind="start",
+            pid=os.getpid(),
+            concurrent=int(bool(global_args.concurrent)),
+        )
+        + "\n"
+    )
     return handle.write
 
 
@@ -276,7 +286,11 @@ def trace_emit(**fields) -> None:
 async def _prefill_leg_logged(
     client, endpoint: str, prefill_req: dict, request_id: str
 ):
-    """Run the prefill leg and log a failure instead of raising."""
+    """Run the prefill leg and log a failure instead of raising.
+
+    Returns the leg's duration in seconds, or None when it failed.
+    """
+    started = time.monotonic()
     try:
         # Output is discarded. With the store-through connector the
         # response returning means the KV transfer has completed.
@@ -285,6 +299,13 @@ async def _prefill_leg_logged(
         logger.exception(
             "Prefill leg failed for %s; decoder will recompute", request_id
         )
+        return None
+    return time.monotonic() - started
+
+
+def _leg_ms(seconds):
+    """A prefill leg's duration in milliseconds; None when it failed."""
+    return None if seconds is None else seconds * 1000.0
 
 
 async def _handle_disagg_request(request: Request, endpoint: str):
@@ -369,14 +390,17 @@ async def _handle_disagg_request(request: Request, endpoint: str):
                     )
                     first_chunk = False
                 yield chunk
+            fields = {}
             if prefill_task is not None:
                 await prefill_task
+                fields["prefill_leg_ms"] = _leg_ms(prefill_task.result())
             trace_emit(
                 side="proxy",
                 kind="done",
                 req=request_id,
                 stream=1,
                 total_ms=(time.monotonic() - send_time) * 1000.0,
+                **fields,
             )
 
         return StreamingResponse(
@@ -385,18 +409,17 @@ async def _handle_disagg_request(request: Request, endpoint: str):
     response = await send_request_to_decoder(
         decode_client.client, endpoint, decode_req
     )
-    if prefill_task is not None:
+    if prefill_task is None:
+        prefill_leg_ms = (prefill_done - send_time) * 1000.0
+    else:
         await prefill_task
+        prefill_leg_ms = _leg_ms(prefill_task.result())
     trace_emit(
         side="proxy",
         kind="done",
         req=request_id,
         stream=0,
-        prefill_leg_ms=(
-            None
-            if prefill_task
-            else (prefill_done - send_time) * 1000.0
-        ),
+        prefill_leg_ms=prefill_leg_ms,
         total_ms=(time.monotonic() - send_time) * 1000.0,
     )
     return JSONResponse(content=response.json())

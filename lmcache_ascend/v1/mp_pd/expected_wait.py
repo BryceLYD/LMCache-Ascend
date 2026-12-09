@@ -34,6 +34,7 @@ class ExpectedWait:
     reached: int = 0  # union end of the arrived chunks, counted from base
     last_progress: float = 0.0
     transfer_started: bool = False
+    first_arrival: Optional[float] = None  # when the first chunk was seen
 
 
 @dataclass
@@ -94,6 +95,8 @@ class ExpectedWaiter:
             wait.last_progress = now
         if wait.reached > wait.base:
             wait.transfer_started = True
+            if wait.first_arrival is None:
+                wait.first_arrival = now
         if wait.reached >= wait.load_end:
             return READY
         if (
@@ -107,3 +110,24 @@ class ExpectedWaiter:
         ):
             return FAILED
         return WAITING
+
+
+def wait_record(wait: ExpectedWait, state: str, now: float) -> dict:
+    """Fields of the trace record for an announced wait that has ended.
+
+    ``state`` is what :meth:`ExpectedWaiter.observe` returned for its
+    last observation and ``now`` the clock reading of that call.
+    ``wait_ms`` is how long the request waited and ``first_ms`` how long
+    until its first chunk was seen (None when none was). ``pd`` counts
+    the tokens that arrived over the announced range and ``need`` the
+    tokens that range holds.
+    """
+    arrived = min(wait.reached, wait.load_end) - wait.base
+    first = wait.first_arrival
+    return {
+        "phase": "arrived" if state == READY else "timeout",
+        "wait_ms": (now - wait.started) * 1000.0,
+        "first_ms": None if first is None else (first - wait.started) * 1000.0,
+        "pd": max(0, arrived),
+        "need": wait.load_end - wait.base,
+    }

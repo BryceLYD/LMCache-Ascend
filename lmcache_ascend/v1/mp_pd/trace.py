@@ -40,8 +40,18 @@ Records and where their times are measured:
     network write, and the whole send.
 ``pd_load`` (D worker)
     Landing arrived chunks into the KV pool.
+``exp_wait`` (D scheduler, a concurrent proxy only)
+    A request's wait for a PD transfer that was announced before it
+    started: ``phase=begin`` when the wait begins, then ``phase=arrived``
+    or ``phase=timeout`` when it ends, with ``wait_ms`` (the whole wait),
+    ``first_ms`` (until the first chunk was seen), ``pd`` and ``need``
+    (tokens). A begin without an end is a request that stopped waiting
+    another way, such as being aborted.
 ``first_chunk`` / ``done`` (proxy)
     The prefill leg, the delay to the decoder's first chunk, the total.
+    With ``--concurrent`` the decoder's delay counts from the moment
+    both legs were sent, and only the ``done`` record has the prefill
+    leg.
 
 ``examples/disagg_prefill/pd_trace_summary.py`` aggregates the records.
 """
